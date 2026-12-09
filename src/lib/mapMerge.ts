@@ -99,3 +99,46 @@ export function mergeSavedMapData(
     conflicts,
   };
 }
+
+/** The parts of local state a save covers, read at the moment the save
+ * started. Compared by reference afterwards: every store edit replaces
+ * `objects`/`stack` with a new array, so "same reference" means "untouched
+ * while the save was in flight". */
+export interface SaveSnapshot {
+  /** Which open map this is: bumped whenever a different map is opened or
+   * a new one started (see mapStore's `mapSession`). */
+  session: number;
+  objects: MapObject[];
+  stack: unknown[];
+  title: string;
+}
+
+/**
+ * Decides local state once a save has finished. A save makes network round
+ * trips (fetch the server copy, merge, write it back), and the user can keep
+ * editing meanwhile; autosave makes that likely, since it fires seconds
+ * after an edit, often mid-drawing. If nothing changed during the save, the
+ * saved objects become the local objects and the map is clean. If anything
+ * changed, the in-flight edits are merged on top of what was saved (base =
+ * the snapshot the save started from, mine = current local objects, theirs =
+ * what was saved), and the map stays dirty so those edits get saved next.
+ * Replacing objects with `saved` unconditionally, as before, silently threw
+ * those edits away and marked the map clean.
+ *
+ * Returns null if a different map was opened (or a new one started) while
+ * the save ran: the save still reached the server, but its id and objects
+ * belong to the map that was open when it started, and applying them would
+ * make the next save overwrite that map with this one's contents.
+ */
+export function reconcileAfterSave(
+  snapshot: SaveSnapshot,
+  current: SaveSnapshot,
+  saved: MapObject[],
+): { objects: MapObject[]; dirty: boolean } | null {
+  if (current.session !== snapshot.session) return null;
+  const objectsChanged = current.objects !== snapshot.objects;
+  const dirty =
+    objectsChanged || current.stack !== snapshot.stack || current.title !== snapshot.title;
+  if (!objectsChanged) return { objects: saved, dirty };
+  return { objects: mergeObjects(snapshot.objects, current.objects, saved).merged, dirty };
+}

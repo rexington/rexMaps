@@ -10,6 +10,7 @@ import {
 import type { CustomOverlayDef } from "@/lib/layers/customOverlay";
 import { layerDef } from "@/lib/layers/registry";
 import { isVectorKind, type ActiveLayer } from "@/lib/layers/types";
+import { reconcileAfterSave, type SaveSnapshot } from "@/lib/mapMerge";
 import { routeLeg } from "@/lib/routing";
 import {
   createCustomOverlay,
@@ -78,6 +79,10 @@ interface MapStore {
 
   // Saved-map tracking
   currentMap: { id: string | null; title: string };
+  /** Bumped when a different map is opened or a new one started; never
+   * persisted. Lets a save that finishes after the user switched maps tell
+   * that the open map is no longer the one it saved (see finishSave). */
+  mapSession: number;
   dirty: boolean;
   /** Off by default — an explicit opt-in, not a silent behavior change.
    * See the debounced-save effect in ObjectsPanel.tsx. */
@@ -181,12 +186,13 @@ interface MapStore {
     data: { objects: MapObject[]; stack: ActiveLayer[]; viewport: Viewport },
   ) => void;
   markSaved: (id: string) => void;
-  /** Replaces `objects` with a server-merged result (see mapMerge.ts) after
-   * a save reconciles offline edits against changes made elsewhere.
-   * Deliberately doesn't touch selectedId/tool/draft the way loadMap does —
-   * this fires mid-session, right after a Save the user is still actively
-   * working through, not a fresh map load. */
-  applyMergedObjects: (objects: MapObject[]) => void;
+  /** Finishes a save: records the map id and takes the saved objects (a
+   * server-merged result, see mapMerge.ts), keeping any edits made while
+   * the save was in flight and leaving the map dirty if there were any
+   * (`reconcileAfterSave`). One `set` so it can't interleave with an edit.
+   * Deliberately doesn't touch selectedId/tool/draft the way loadMap does:
+   * this fires mid-session, while the user may still be working. */
+  finishSave: (id: string, snapshot: SaveSnapshot, saved: MapObject[]) => void;
 }
 
 const DEFAULT_STACK: ActiveLayer[] = [
@@ -222,6 +228,7 @@ export const useMapStore = create<MapStore>()(
       snapEnabled: true,
       sentinel: { days: 7, mode: "latest" },
       currentMap: { id: null, title: "Untitled map" },
+      mapSession: 0,
       dirty: false,
       autosaveEnabled: false,
       offlinePacks: [],
@@ -414,17 +421,18 @@ export const useMapStore = create<MapStore>()(
         set((s) => ({ currentMap: { ...s.currentMap, title }, dirty: true })),
 
       newMap: () =>
-        set({
+        set((s) => ({
           objects: [],
           selectedId: null,
           draft: null,
           tool: "select",
           currentMap: { id: null, title: "Untitled map" },
+          mapSession: s.mapSession + 1,
           dirty: false,
-        }),
+        })),
 
       loadMap: (id, title, data) =>
-        set({
+        set((s) => ({
           objects: data.objects,
           stack: data.stack,
           viewport: data.viewport,
@@ -432,13 +440,22 @@ export const useMapStore = create<MapStore>()(
           draft: null,
           tool: "select",
           currentMap: { id, title },
+          mapSession: s.mapSession + 1,
           dirty: false,
-        }),
+        })),
 
       markSaved: (id) =>
         set((s) => ({ currentMap: { ...s.currentMap, id }, dirty: false })),
 
-      applyMergedObjects: (objects) => set({ objects }),
+      finishSave: (id, snapshot, saved) =>
+        set((s) => {
+          const next = reconcileAfterSave(
+            snapshot,
+            { session: s.mapSession, objects: s.objects, stack: s.stack, title: s.currentMap.title },
+            saved,
+          );
+          return next ? { currentMap: { ...s.currentMap, id }, ...next } : {};
+        }),
     }),
     {
       name: "rexmaps-state",

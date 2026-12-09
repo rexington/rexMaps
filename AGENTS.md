@@ -19,6 +19,11 @@ decision log. `docs/LAYERS.md` catalogs every tile source with endpoints/terms.
   `@opennextjs/cloudflare`. Deploy: `npm run deploy`; local CF preview:
   `npm run preview`; plain dev: `npm run dev`.
 - MapLibre GL v6 + zustand (`persist` → localStorage) + Tailwind v4 + dnd-kit.
+- Tests: `npm test` (Node's built-in runner, no extra dependencies, runs the
+  `.ts` files directly). Only modules whose runtime imports are relative
+  `.ts`-resolvable can be tested this way — keep testable logic in pure
+  modules with type-only imports (e.g. `src/lib/mapMerge.ts`), and import
+  them from `tests/` with the `.ts` extension.
 - D1 (saved maps, Stage 2+): binding commented in `wrangler.jsonc`; access via
   `getCloudflareContext().env` in route handlers.
 - Auth is **in-app**: Google OpenID Connect + D1-backed sessions

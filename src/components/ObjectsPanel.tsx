@@ -35,6 +35,7 @@ import {
   listMaps,
   setMapPublic,
   updateMap,
+  type SavedMapData,
   type SavedMapSummary,
 } from "@/lib/savedMaps";
 import { signOutAndClear, useMapStore } from "@/store/mapStore";
@@ -412,7 +413,7 @@ export default function ObjectsPanel() {
   const authUser = useMapStore((s) => s.authUser);
   const autosaveEnabled = useMapStore((s) => s.autosaveEnabled);
   const setAutosaveEnabled = useMapStore((s) => s.setAutosaveEnabled);
-  const { setTitle, newMap, loadMap, markSaved, importObjects, applyMergedObjects } = useMapStore();
+  const { setTitle, newMap, loadMap, markSaved, importObjects, finishSave } = useMapStore();
 
   async function handleSignOut() {
     if (dirty && !confirm("Discard unsaved changes?")) return;
@@ -425,6 +426,10 @@ export default function ObjectsPanel() {
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const saveQueue = useRef<Promise<unknown>>(Promise.resolve());
+  // Bumped when a save finishes with the map still dirty (edits made during
+  // the save); re-arms the autosave timer below.
+  const [resaveKick, setResaveKick] = useState(0);
 
   function showSyncNotice(conflicts: number) {
     setSyncNotice(
@@ -451,28 +456,48 @@ export default function ObjectsPanel() {
    * nothing to merge against yet). Throws on failure, including offline —
    * callers decide whether that's alert-worthy or silent.
    */
-  async function saveMap(): Promise<{ conflicts: number }> {
+  function saveMap(): Promise<{ conflicts: number }> {
+    // One save at a time: autosave and a Save click can otherwise overlap,
+    // and two saves for a new map would create it twice. Each queued save
+    // reads fresh state when it starts, so running them in order is correct.
+    const run = saveQueue.current.catch(() => {}).then(saveMapNow);
+    saveQueue.current = run;
+    return run;
+  }
+
+  async function saveMapNow(): Promise<{ conflicts: number }> {
     const s = useMapStore.getState();
     const title = s.currentMap.title.trim() || "Untitled map";
     const mine = { objects: s.objects, stack: s.stack, viewport: s.viewport };
+    // What this save covers, for finishSave to compare against afterwards:
+    // anything edited during the round trips below is kept, not overwritten.
+    const snapshot = {
+      session: s.mapSession,
+      objects: s.objects,
+      stack: s.stack,
+      title: s.currentMap.title,
+    };
 
-    if (!s.currentMap.id) {
-      const { id } = await createMap(title, mine);
+    let saved: SavedMapData;
+    let id = s.currentMap.id;
+    let conflicts = 0;
+    if (!id) {
+      ({ id } = await createMap(title, mine));
       cacheMapBody(id, title, mine, 0);
-      markSaved(id);
-      return { conflicts: 0 };
+      saved = mine;
+    } else {
+      const theirs = await getMap(id); // throws (TypeError) if offline
+      const cachedBase = getCachedMapBody(id);
+      const base = cachedBase ? cachedBase.data : theirs.data;
+      ({ data: saved, conflicts } = mergeSavedMapData(base, mine, theirs.data));
+      await updateMap(id, title, saved);
+      cacheMapBody(id, title, saved, theirs.is_public);
     }
 
-    const id = s.currentMap.id;
-    const theirs = await getMap(id); // throws (TypeError) if offline
-    const cachedBase = getCachedMapBody(id);
-    const base = cachedBase ? cachedBase.data : theirs.data;
-    const { data: merged, conflicts } = mergeSavedMapData(base, mine, theirs.data);
-
-    await updateMap(id, title, merged);
-    cacheMapBody(id, title, merged, theirs.is_public);
-    applyMergedObjects(merged.objects);
-    markSaved(id);
+    finishSave(id, snapshot, saved.objects);
+    // Edits made during the save left the map dirty, but `dirty` never
+    // went false, so the autosave effect below wouldn't re-run on its own.
+    if (useMapStore.getState().dirty) setResaveKick((k) => k + 1);
     return { conflicts };
   }
 
@@ -509,8 +534,8 @@ export default function ObjectsPanel() {
       }
     }, AUTOSAVE_DEBOUNCE_MS);
     return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- reads fresh state at fire time; only dirty/autosaveEnabled should retrigger
-  }, [autosaveEnabled, dirty]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reads fresh state at fire time; only dirty/autosaveEnabled/resaveKick should retrigger
+  }, [autosaveEnabled, dirty, resaveKick]);
 
   // Mirror all saved maps for offline use once per app load (no-op offline).
   useEffect(() => {

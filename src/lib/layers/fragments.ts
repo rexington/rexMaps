@@ -34,7 +34,7 @@ function isGet(x: unknown): boolean {
  * Only expression syntax (`["get", k]`) is rewritten. Legacy filters
  * (`["<=", "k", 6]`) already skip missing keys quietly and are left alone.
  */
-function guardNumericComparisons(expr: unknown): unknown {
+export function guardNumericComparisons(expr: unknown): unknown {
   if (!Array.isArray(expr)) return expr;
   if (expr.length === 3 && NUMERIC_CMP.has(expr[0])) {
     const [, a, b] = expr;
