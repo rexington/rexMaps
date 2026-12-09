@@ -104,7 +104,65 @@ function areaSortKey(e: OsmElement): [number, number] {
   return [2, 0];
 }
 
-export async function queryOsmFeatures(pt: LngLat, signal?: AbortSignal): Promise<OsmQueryResult> {
+/**
+ * Public Overpass instances, tried in order. The main instance has been
+ * failing for weeks at a time (502s under load, and a "your queries are
+ * banned" error some clients get with HTTP 200), so a second instance is
+ * tried on any failure. maps.mail.ru is listed as a public instance on the
+ * OSM wiki, has no key, sends CORS `*`, and keeps the areas database that
+ * `is_in` needs. overpass.private.coffee and overpass.kumi.systems were
+ * also tested on 2026-12-09 and returned database errors, so they are not
+ * listed. One request per click still applies: the backup is only asked
+ * when the main instance has already failed.
+ */
+// Per-instance time limits. The main instance gets 20s: above the query's
+// own [timeout:15] so Overpass can report its own timeout, but short enough
+// that a hung main instance still leaves time for the backup. The backup
+// gets 45s because it is slow, not broken: measured 2026-12-09, it took
+// ~27s to send the first byte of a correct answer for this exact query.
+const OVERPASS_ENDPOINTS = [
+  { url: "https://overpass-api.de/api/interpreter", timeoutMs: 20_000 },
+  { url: "https://maps.mail.ru/osm/tools/overpass/api/interpreter", timeoutMs: 45_000 },
+];
+
+/** One instance. Throws on anything that isn't a usable result: a bad HTTP
+ * status, a body that isn't JSON (some instances send an HTML error page),
+ * a JSON `error` (the ban message), or a `remark` with no elements
+ * (Overpass's way of reporting a runtime error or timeout under HTTP 200). */
+async function fetchOverpass(
+  endpoint: string,
+  timeoutMs: number,
+  ql: string,
+  signal?: AbortSignal,
+): Promise<OsmElement[]> {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const res = await fetch(`${endpoint}?data=${encodeURIComponent(ql)}`, {
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  });
+  if (!res.ok) throw new Error(`Overpass HTTP ${res.status} from ${endpoint}`);
+  let data: { elements?: OsmElement[]; error?: string; remark?: string };
+  try {
+    data = await res.json();
+  } catch {
+    throw new Error(`Overpass returned non-JSON from ${endpoint}`);
+  }
+  if (data.error) throw new Error(`Overpass error from ${endpoint}: ${data.error}`);
+  if (!Array.isArray(data.elements)) throw new Error(`Overpass returned no elements from ${endpoint}`);
+  if (data.remark && data.elements.length === 0) {
+    throw new Error(`Overpass remark from ${endpoint}: ${data.remark}`);
+  }
+  return data.elements;
+}
+
+/** `onBackup` runs when the main instance has failed and the slower backup
+ * is about to be asked, so the UI can say why the wait is long. Aborting
+ * `signal` (e.g. the popup was closed) stops the query and skips the
+ * backup. */
+export async function queryOsmFeatures(
+  pt: LngLat,
+  signal?: AbortSignal,
+  onBackup?: () => void,
+): Promise<OsmQueryResult> {
   const [lng, lat] = pt;
   // Every statement inside a union block needs its own trailing `;`,
   // including the last one before the closing `)` — omitting it is a
@@ -117,20 +175,29 @@ export async function queryOsmFeatures(pt: LngLat, signal?: AbortSignal): Promis
     `way(around:${RADIUS_M},${lat},${lng});` +
     `relation(around:${RADIUS_M},${lat},${lng}););` +
     `out tags center ${RAW_CAP};`;
-  const res = await fetch(`https://overpass-api.de/api/interpreter?data=${encodeURIComponent(ql)}`, {
-    signal,
-  });
-  if (!res.ok) throw new Error(`Overpass HTTP ${res.status}`);
-  const data = (await res.json()) as { elements: OsmElement[] };
+  let elements: OsmElement[] | undefined;
+  const failures: unknown[] = [];
+  for (const [i, { url, timeoutMs }] of OVERPASS_ENDPOINTS.entries()) {
+    if (i > 0) onBackup?.();
+    try {
+      elements = await fetchOverpass(url, timeoutMs, ql, signal);
+      break;
+    } catch (err) {
+      // The caller cancelled (popup replaced/closed): don't try the backup.
+      if (signal?.aborted) throw err;
+      failures.push(err);
+    }
+  }
+  if (!elements) throw new AggregateError(failures, "All Overpass instances failed");
 
-  const areas = data.elements
+  const areas = elements
     .filter((e) => e.type === "area" && hasCuratedTags(e))
     .sort((a, b) => {
       const ka = areaSortKey(a);
       const kb = areaSortKey(b);
       return ka[0] - kb[0] || ka[1] - kb[1];
     });
-  const nearby = data.elements
+  const nearby = elements
     .filter((e) => e.type !== "area" && hasCuratedTags(e))
     .sort((a, b) => distanceM(pt, a) - distanceM(pt, b));
 

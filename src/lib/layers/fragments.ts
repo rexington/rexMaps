@@ -18,6 +18,32 @@ export interface StyleFragment {
 
 const fragmentCache = new Map<string, Promise<StyleFragment>>();
 
+const NUMERIC_CMP = new Set(["<", "<=", ">", ">="]);
+
+function isGet(x: unknown): boolean {
+  return Array.isArray(x) && x.length === 2 && x[0] === "get" && typeof x[1] === "string";
+}
+
+/**
+ * Upstream styles compare optional feature properties to numbers, e.g.
+ * OpenFreeMap Liberty's shield layers use `["<=", ["get", "ref_length"], 6]`.
+ * Roads without a `ref_length` make `get` return null, and MapLibre v6
+ * logs "Expected value to be of type number, but found null" before
+ * treating the filter as false. Wrapping the comparison in a `case` that
+ * checks the type first gives the same result (false) without the warning.
+ * Only expression syntax (`["get", k]`) is rewritten. Legacy filters
+ * (`["<=", "k", 6]`) already skip missing keys quietly and are left alone.
+ */
+function guardNumericComparisons(expr: unknown): unknown {
+  if (!Array.isArray(expr)) return expr;
+  if (expr.length === 3 && NUMERIC_CMP.has(expr[0])) {
+    const [, a, b] = expr;
+    const getter = isGet(a) && typeof b === "number" ? a : isGet(b) && typeof a === "number" ? b : null;
+    if (getter) return ["case", ["==", ["typeof", getter], "number"], expr, false];
+  }
+  return expr.map(guardNumericComparisons);
+}
+
 function prefixFragment(defId: string, style: StyleSpecification): StyleFragment {
   const sources: Record<string, SourceSpecification> = {};
   for (const [name, src] of Object.entries(style.sources ?? {})) {
@@ -27,6 +53,9 @@ function prefixFragment(defId: string, style: StyleSpecification): StyleFragment
     const copy = { ...layer, id: `${defId}/${layer.id}` };
     if ("source" in copy && typeof copy.source === "string") {
       copy.source = `${defId}:${copy.source}`;
+    }
+    if ("filter" in copy && copy.filter !== undefined) {
+      copy.filter = guardNumericComparisons(copy.filter) as typeof copy.filter;
     }
     return copy as LayerSpecification;
   });

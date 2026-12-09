@@ -9,6 +9,7 @@ import {
   type GeoJSONSource,
   type LngLat as MaplibreLngLat,
   type MapMouseEvent,
+  type StyleSpecification,
 } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { useEffect, useRef, useState } from "react";
@@ -223,12 +224,25 @@ function buildOsmQueryContent({ areas, nearby }: OsmQueryResult): HTMLElement {
 
 /** Loading indicator shown immediately, before the Overpass fetch resolves —
  * a click-triggered network call has no other "this is working" signal. */
-function loadingPopupContent(): HTMLElement {
+function loadingPopupContent(text = "Querying OpenStreetMap…"): HTMLElement {
   const el = document.createElement("div");
   el.style.fontSize = "12px";
   el.style.color = "#6b7280";
-  el.textContent = "Querying OpenStreetMap…";
+  el.textContent = text;
   return el;
+}
+
+/** Whether the map's current style can take a `setStyle(..., {diff: true})`.
+ * This is MapLibre's own precondition for diffing (`Style._checkLoaded`),
+ * which is set once the style JSON and sprite have loaded. It is not
+ * `map.isStyleLoaded()`: that also waits for every source's tiles, which
+ * can stay false for a long time after `style.load` has already fired, so
+ * waiting on `style.load` against it could hang. `_loaded` is internal and
+ * not in the typings; if a MapLibre upgrade drops it, this returns true and
+ * we are back to MapLibre's own fallback (a full rebuild plus a warning). */
+function styleIsLoaded(map: MaplibreMap): boolean {
+  const style = (map as unknown as { style?: { _loaded?: boolean } }).style;
+  return style?._loaded !== false;
 }
 
 /** Sequence guard so a slow/stale response can never update a popup the
@@ -241,12 +255,22 @@ function showOsmQueryPopup(map: MaplibreMap, e: Pick<MapMouseEvent, "lngLat">) {
     .setLngLat(e.lngLat)
     .setDOMContent(loadingPopupContent())
     .addTo(map);
-  queryOsmFeatures([e.lngLat.lng, e.lngLat.lat])
+  // Closing the popup (including by clicking elsewhere on the map) cancels
+  // the request, so a slow backup query isn't left running for nothing.
+  const abort = new AbortController();
+  popup.on("close", () => abort.abort());
+  queryOsmFeatures([e.lngLat.lng, e.lngLat.lat], abort.signal, () => {
+    if (mySeq !== osmQuerySeq || !popup.isOpen()) return;
+    popup.setDOMContent(
+      loadingPopupContent("Main OpenStreetMap server unavailable — trying a backup (can take ~30s)…"),
+    );
+  })
     .then((result) => {
       if (mySeq !== osmQuerySeq || !popup.isOpen()) return;
       popup.setDOMContent(buildOsmQueryContent(result));
     })
     .catch((err) => {
+      if (abort.signal.aborted) return; // popup closed; nothing to report
       console.warn("OSM feature query failed", err);
       if (mySeq !== osmQuerySeq || !popup.isOpen()) return;
       const el = document.createElement("div");
@@ -777,6 +801,24 @@ export default function MapView() {
       if (cancelled || seq !== buildSeq.current) return;
       const map = mapRef.current;
       if (!map) return;
+      // A diff against a style that hasn't finished loading (the initial
+      // empty style, or a previous full rebuild still in flight) fails, and
+      // MapLibre falls back to rebuilding from scratch with a console
+      // warning. Wait for the current style to load, then diff. The
+      // cancellation guard above runs again when the deferred apply fires.
+      if (!styleIsLoaded(map)) {
+        const onLoad = () => apply(style);
+        map.once("style.load", onLoad);
+        cancelDeferred = () => map.off("style.load", onLoad);
+        return;
+      }
+      apply(style);
+    });
+    let cancelDeferred: (() => void) | undefined;
+    const apply = (style: StyleSpecification) => {
+      if (cancelled || seq !== buildSeq.current) return;
+      const map = mapRef.current;
+      if (!map) return;
       map.setStyle(style, { diff: true });
       // Defensive: re-ensure marker images in case setStyle reset them.
       ensureMarkerIcons(map, useMapStore.getState().objects);
@@ -800,9 +842,10 @@ export default function MapView() {
         prevOverlaySig.current = signature;
         refreshCustomOverlays(map, active, undefined, useMapStore.getState().setCustomOverlayStatus);
       }
-    });
+    };
     return () => {
       cancelled = true;
+      cancelDeferred?.();
     };
   }, [stack, sentinel, trailOverlay, customOverlays, online]);
 
